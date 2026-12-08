@@ -159,7 +159,7 @@ module Dynflow
           # we can't do any operation until the Rails.application.dynflow.world is set
           config.auto_execute        = false
           config.auto_validity_check = false
-          if sidekiq_worker? && !Sidekiq.configure_server { |c| c[:queues].include?("dynflow_orchestrator") }
+          if sidekiq_worker? && !Sidekiq.configure_server { |c| c[:queues].any? { |q| q == 'dynflow_orchestrator' || q.start_with?('dynflow_orchestrator:') } }
             config.delayed_executor = nil
           end
         end
