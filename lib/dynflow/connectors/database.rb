@@ -4,11 +4,17 @@ module Dynflow
   module Connectors
     class Database < Abstract
       class PostgresListerner
-        def initialize(core, world_id, db)
-          @core     = core
-          @db       = db
-          @world_id = world_id
-          @started  = Concurrent::AtomicReference.new
+        # Seconds to wait before listening again after the connection used
+        # for LISTEN failed
+        RETRY_INTERVAL = 5
+
+        def initialize(core, world_id, db, logger = nil, retry_interval: RETRY_INTERVAL)
+          @core           = core
+          @db             = db
+          @world_id       = world_id
+          @logger         = logger
+          @retry_interval = retry_interval
+          @started        = Concurrent::AtomicReference.new
         end
 
         def self.notify_supported?(db)
@@ -22,12 +28,30 @@ module Dynflow
         def start
           @started.set true
           @thread = Thread.new do
-            @db.listen("world:#{@world_id}", :loop => true) do
-              if started?
-                @core << :check_inbox
-              else
-                break # the listener is stopped: don't continue listening
+            while started?
+              begin
+                listen
+              rescue StandardError => e
+                break unless started?
+
+                # Without this thread the world only notices new envelopes on
+                # the periodic inbox check, so don't let a dropped connection
+                # (database restart, failover, network or pooler timeout)
+                # end it: listen again, and catch up on what was missed.
+                @logger&.error("Listening for envelopes failed, retrying in #{@retry_interval}s: #{e.class}: #{e.message}")
+                sleep @retry_interval
+                @core << :check_inbox if started?
               end
+            end
+          end
+        end
+
+        def listen
+          @db.listen("world:#{@world_id}", :loop => true) do
+            if started?
+              @core << :check_inbox
+            else
+              break # the listener is stopped: don't continue listening
             end
           end
         end
@@ -100,7 +124,7 @@ module Dynflow
 
         def postgres_listen_start
           if PostgresListerner.notify_supported?(@world.persistence.adapter.db)
-            @postgres_listener ||= PostgresListerner.new(self, @world.id, @world.persistence.adapter.db)
+            @postgres_listener ||= PostgresListerner.new(self, @world.id, @world.persistence.adapter.db, @world.logger)
             @postgres_listener.start unless @postgres_listener.started?
           end
         end
